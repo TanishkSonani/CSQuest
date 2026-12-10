@@ -1,3 +1,4 @@
+import {icon} from './icons.js';
 import {escapeHtml as h} from '/shared/engine.js';
 import {displayBytes} from './explorer-layout.js';
 import {setPlaybackQueue,isLibraryMedia} from './library-playback-queue.js';
@@ -10,7 +11,8 @@ export function mountLibraryExperience({api,root,admin,entries,selectedIds,navig
  if(root.querySelector('[data-library-tools]'))return;
  const toolbar=document.createElement('nav');toolbar.className='library-tools-toolbar';toolbar.dataset.libraryTools='';toolbar.setAttribute('aria-label','Library tools');
  const actions=[['continue','Continue'],['playlists','Playlists'],['transfers','Transfers'],...(admin?[['sharing-overview','Sharing overview'],['access-preview','Preview access'],['storage-insights','Storage insights'],['activity','Activity']]:[])];
- toolbar.innerHTML=actions.map(([action,label])=>`<button type="button" class="text-button" data-experience="${action}">${h(label)}</button>`).join('');root.querySelector('.library-heading').after(toolbar);
+ const glyphs={'continue':'play','playlists':'sound','transfers':'upload','sharing-overview':'share','access-preview':'users','storage-insights':'drive','activity':'clock'};
+ toolbar.innerHTML=actions.map(([action,label])=>`<button type="button" class="text-button" data-experience="${action}">${icon(glyphs[action])}<span>${h(label)}</span></button>`).join('');root.querySelector('.library-heading').after(toolbar);
  toolbar.onclick=e=>{const action=e.target.closest('[data-experience]')?.dataset.experience;if(!action)return;if(action==='transfers'){transfers();return;}show(action);};
  async function show(action){
   const d=dialog(actions.find(a=>a[0]===action)[1]),box=d.querySelector('[data-experience-body]'),error=d.querySelector('[data-dialog-error]');box.innerHTML='<p role="status">Loading…</p>';
