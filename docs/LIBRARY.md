@@ -1,5 +1,17 @@
 # Private Library
 
+## Explorer layout and video lengths
+
+The Library retains CSQuest's palette, typeface and full-screen workspace. The desktop and mobile layouts use consistent spacing, quieter list dividers, an aligned address/search bar, a command toolbar and optional details pane. Phones use 48px primary controls, 24px selection checkboxes, bounded filename wrapping and a horizontally scrollable command strip. File contents scroll independently; short landscape screens retain visible file space.
+
+List view includes a **Length** column for videos. Browser-readable durations are requested as metadata, two files at a time, as rows become visible. Choose video checkboxes and press **Total video length** in the selection footer to calculate their combined duration. Files whose length cannot be read are reported separately and excluded from the displayed sum; pending metadata is identified. Non-video files and folders do not count. Duration support depends on browser/container compatibility, including for MKV. No transcoder or permanent video renditions are added.
+
+Metadata results are cached in memory for the current page, keyed by the protected URL, size and modification date. Metadata elements are released after success, error or timeout and when leaving the view. Normal authenticated or scoped public file routes enforce access. The total is for directly selected videos, not the recursive contents of selected folders. Public pages retain their existing single-item selection model. Share actions use a connected-nodes icon instead of a heart.
+
+Design references: the supplied Fernway [desktop](https://madegooddesigns.com/inspiration/ui/file-manager-web-corporate-12fd5588804d) and [mobile](https://madegooddesigns.com/inspiration/ui/file-manager-mobile-corporate-ac118f26245c) instructions, [Dolphin's panels](https://docs.kde.org/stable_kf6/en/dolphin/dolphin/panels.html) and [view modes](https://docs.kde.org/stable_kf6/en/dolphin/dolphin/dolphin-view.html), and [File Explorer navigation](https://support.microsoft.com/en-us/accessibility/windows/use-a-screen-reader-to-explore-and-navigate-file-explorer-in-windows). Layout principles are adapted to the existing product theme.
+
+`node tests/library-design-browser.cjs` checks real MP4 metadata, partial totals, share iconography, private/public pages, search, phone controls and light/dark layouts. `node tests/library-panes-browser.cjs` covers independent scrolling, long names, tree navigation and landscape layouts. These are local browser checks, not deployment verification.
+
 ## Sharing and access
 
 Signup always creates a **Learner**. **Admin → Users & Access** can create Admin or Library-only accounts, and grant one or many users read-only or read/write access to entire drives or selected directories. Directory grants include descendants; writes cannot rename/delete the grant root itself unless its parent is writable. Existing grants remain read-only. Full access can be read-only or read/write across all locations; limited access specifies permissions per location. Overlapping grants are additive. Library-only accounts open directly into Library without learning navigation, and learning APIs reject their requests. Newly created Library accounts have no locations until granted. Revocation blocks subsequent uploads and file changes. Existing users and learning records are preserved. Public sharing and capacity settings remain Admin-only. Physical storage details are Admin-only.
