@@ -24,11 +24,21 @@ export function mountLibraryDrawer(root){
   }else{for(const {node,marker} of moved){if(marker.isConnected)marker.replaceWith(node);}moved.length=0;body.replaceChildren();}
  }
  let touch=null;
- function start(event){if(!media.matches||event.touches.length!==1||document.querySelector('dialog[open]:not(.library-mobile-drawer)'))return;const p=event.touches[0];if(dialog.open||p.clientX<=28)touch={x:p.clientX,y:p.clientY,opened:dialog.open};}
- function end(event){if(!touch)return;const begin=touch;touch=null;const p=event.changedTouches[0],dx=p.clientX-begin.x,dy=p.clientY-begin.y;if(Math.abs(dx)<64||Math.abs(dx)<Math.abs(dy)*1.5)return;if(begin.opened&&dx<0)close();else if(!begin.opened&&dx>0)open();}
- function moveTouch(event){if(!touch||event.touches.length!==1)return;const p=event.touches[0],dx=Math.abs(p.clientX-touch.x),dy=Math.abs(p.clientY-touch.y);if(dx>16&&dx>dy*1.5&&event.cancelable)event.preventDefault();if(dx>=64)end({changedTouches:event.touches});}
- document.addEventListener('touchstart',start,{passive:true});document.addEventListener('touchmove',moveTouch,{passive:false});document.addEventListener('touchend',end,{passive:true});media.addEventListener('change',sync);
+ function cancelTouch(){touch=null;}
+ function start(event){
+  touch=null;
+  if(!media.matches||event.touches.length!==1||document.querySelector('dialog[open]:not(.library-mobile-drawer)'))return;
+  if(!root.contains(event.target)&&event.touches[0].clientX>28)return;
+  if(event.target.closest('input,textarea,select,video,audio,[contenteditable="true"],[role="slider"]')&&!(event.target.matches('input[type="checkbox"]')&&event.touches[0].clientX<=28))return;
+  if(!dialog.open&&event.target.closest('button,a,summary')&&!event.target.closest('[data-lib-open],[data-lib-drive],[data-public-drive]'))return;
+  // Leave horizontal tables, breadcrumbs and other native scrolling surfaces alone.
+  for(let node=event.target;node&&node!==root;node=node.parentElement){if(node.scrollWidth>node.clientWidth+2&&/auto|scroll/.test(getComputedStyle(node).overflowX))return;}
+  const p=event.touches[0];touch={x:p.clientX,y:p.clientY,opened:dialog.open,time:performance.now()};
+ }
+ function end(event){if(!touch)return;const begin=touch;touch=null;const p=event.changedTouches[0];if(!p||performance.now()-begin.time>900)return;const dx=p.clientX-begin.x,dy=p.clientY-begin.y;if(Math.abs(dx)<64||Math.abs(dx)<Math.abs(dy)*1.5)return;if(begin.opened&&dx<0)close();else if(!begin.opened&&(dx<0||begin.x<=28&&dx>0))open();}
+ function moveTouch(event){if(!touch)return;if(event.touches.length!==1){cancelTouch();return;}const p=event.touches[0],dx=p.clientX-touch.x,dy=Math.abs(p.clientY-touch.y);if(dy>16&&dy>Math.abs(dx)){cancelTouch();return;}const intended=dx<0||!touch.opened&&touch.x<=28&&dx>0;if(intended&&Math.abs(dx)>16&&Math.abs(dx)>dy*1.5&&event.cancelable)event.preventDefault();if(Math.abs(dx)>=64)end({changedTouches:event.touches});}
+ document.addEventListener('touchstart',start,{passive:true});document.addEventListener('touchmove',moveTouch,{passive:false});document.addEventListener('touchend',end,{passive:true});document.addEventListener('touchcancel',cancelTouch,{passive:true});media.addEventListener('change',sync);
  const lifecycle=new MutationObserver(()=>{if(!button.isConnected)release();});lifecycle.observe(document.body,{childList:true,subtree:true});
- release=()=>{lifecycle.disconnect();close();media.removeEventListener('change',sync);document.removeEventListener('touchstart',start);document.removeEventListener('touchmove',moveTouch);document.removeEventListener('touchend',end);for(const {node,marker} of moved){if(marker.isConnected)marker.replaceWith(node);}root.classList.remove('has-mobile-library-drawer');dialog.remove();button.remove();};
+ release=()=>{lifecycle.disconnect();close();cancelTouch();media.removeEventListener('change',sync);document.removeEventListener('touchstart',start);document.removeEventListener('touchmove',moveTouch);document.removeEventListener('touchend',end);document.removeEventListener('touchcancel',cancelTouch);for(const {node,marker} of moved){if(marker.isConnected)marker.replaceWith(node);}root.classList.remove('has-mobile-library-drawer');dialog.remove();button.remove();};
  sync();
 }

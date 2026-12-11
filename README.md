@@ -25,6 +25,7 @@ All 11 subjects are available, with 2,592 designed lesson levels. Lessons combin
 - Learning: concept search, saved rounds, mistake recovery, spaced review, daily goals, XP, streaks and milestones.
 - Accounts: server-saved progress, avatars, recovery codes, backups and account deletion. Public registration creates learner accounts; administrators manage roles and location permissions.
 - Social: friends, optional community rankings, leagues, challenges and shared goals.
+- Navigation: grouped learning and personal pages, a compact sidebar, and **Find a page** (Ctrl/Cmd+K on desktop; More on mobile). Search only shows pages available to the signed-in account.
 - Library: an Explorer-style workspace with Boot, Block and Object drives, folders, parallel upload queues, resumable transfers, search, metadata, previews, playlists and activity history. Learner access is granted by an administrator. Public drives or folders can have passwords, upload permissions and capacity limits.
 - Media: podcast listening, image/PDF previews and audio/video playback with adjustable speed, seek controls, subtitles and saved position.
 - Remote workspace: administrator-only Firefox and VM Terminal launched from Library > Boot. Firefox includes audio streaming, adaptive RAM limits and Smooth video / Sharper text modes.
