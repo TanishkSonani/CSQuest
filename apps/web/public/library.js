@@ -1,4 +1,5 @@
 import {mountLibraryDrawer} from './library-mobile-drawer.js';
+import {loadingView} from './loading-ui.js';
 import {mountVideoLengths} from './library-video-lengths.js';
 import {mountLibraryExperience} from './library-experience.js';
 import {setPlaybackQueue,setQueueCurrent,advanceQueue,mountQueueControls,isLibraryMedia} from './library-playback-queue.js';
@@ -69,7 +70,7 @@ async function api(action,body,{method,signal}={}){
  const response=await fetch('/api/library/'+action,{method:method||(body?'POST':'GET'),headers:{...(body&&method!=='PUT'?{'Content-Type':'application/json'}:{}),'X-CSQuest-Request':'1'},credentials:'same-origin',cache:'no-store',body:body?(method==='PUT'?body:JSON.stringify(body)):undefined,signal:signal?AbortSignal.any([signal,timeout]):timeout});
  let value;try{value=await response.json();}catch{throw Object.assign(Error('The server returned an unexpected response. Refresh and retry.'),{status:response.status});}if(!response.ok)throw Object.assign(Error(value.error||'Library request failed.'),{status:response.status});if(value.undoId)showLibraryUndo(api,value.undoId,refresh);return value;
 }
-export function libraryView(){return '<section class="library" data-library aria-label="Private file library"><div class="loading-state" role="status">Opening your library…</div></section>';}
+export function libraryView(){return '<section class="library" data-library aria-label="Private file library">'+loadingView({title:'Opening your Library',message:'Getting your drives and folders ready.'})+'</section>';}
 export function mountLibrary(){
  detailsOpen=false;
  const next=account.user?.id||null;
@@ -91,6 +92,7 @@ function treeMarkup(){return explorerTree(allFolders,{current:folder,open:expand
 function storageMarkup(){return volumes&&canManage()?`<section class="library-storage-details" aria-label="Storage details"><h2>Storage details</h2><div class="library-table-scroll"><table><caption class="sr-only">Physical volume usage and library limits</caption><thead><tr><th>Volume</th><th>Filesystem total</th><th>System / other / reserved</th><th>Filesystem free</th><th>Platform buffer</th></tr></thead><tbody>${volumes.map(v=>`<tr><th>${h(v.name)}</th><td>${bytes(v.total)}${v.kind==='object'?' (limit)':''}</td><td>${v.online?bytes(Math.max(0,v.total-v.free-v.used)):'—'}</td><td>${bytes(v.free)}</td><td>${v.kind==='object'?'Not applicable':bytes(v.buffer)}</td></tr>`).join('')}</tbody></table></div>${volumes.some(v=>v.shared)?'<p class="tiny-note">Local preview: both directories share one physical filesystem. Free space and upload reservations are shared.</p>':''}<p class="tiny-note">Library allocations are capped. Disk space protects room for the platform, database, and backups. Object Storage shows its configurable Library limit rather than a physical disk size.</p></section>`:'';}
 function draw(){
  const el=root();if(!el)return;
+ if(busy&&!volumes&&!problem){el.innerHTML=loadingView({title:'Opening your Library',message:'Getting your drives and folders ready.'});return;}
  const current=volumes?.find(v=>v.id===drive),title=drive?(crumbs.at(-1)?.name||current?.name||'Storage'):'This PC';
  el.innerHTML=`<header class="library-heading"><div><div class="page-eyebrow">LIBRARY · YOUR PRIVATE SPACE</div><h1>${h(title)}</h1><p class="page-description">${drive?'Organize your folders, files, films, and sounds.':'Your drives. Your files. Everything in its place.'}</p></div><button class="btn secondary library-refresh" data-lib-action="refresh" ${busy?'disabled':''}>${icon('refresh')} ${busy?'CHECKING…':'REFRESH STORAGE'}</button></header>
  <div class="library-status"><span>${checkedAt?'Last checked '+new Date(checkedAt).toLocaleString():'Storage has not been checked yet'}</span><span>${drive&&current?bytes(current.available)+' available · '+bytes(current.quota)+' allocation':(volumes?volumes.map(v=>bytes(v.quota)+' '+v.id).join(' · '):'Boot and Block storage')}</span></div>

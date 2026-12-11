@@ -1,5 +1,6 @@
 import {mountShellControls} from './shell-controls.js';
 import {mountWorkspaceUI,pageFinder} from './workspace-ui.js';
+import {loadingView} from './loading-ui.js';
 import {adminView,helpView,mountPlatform} from './platform-ui.js';
 import {libraryView,mountLibrary} from './library.js';
 import {mountTocLab} from './toc-labs.js';
@@ -72,7 +73,7 @@ function render(){
   clearLearningPath();
   applyTheme();
   if(!authenticated()){session=null;closeDialog();$('#app').innerHTML=loginView(themeButton());return;}
-  if(!account.user?.libraryOnly&&!units.length&&!loadingSubject){$('#app').innerHTML='<div class="loading-state" role="status"><h1>A little learning is on its way.</h1><p>Loading your subject…</p></div>';return;}
+  if(!account.user?.libraryOnly&&!units.length&&!loadingSubject){$('#app').innerHTML=loadingView({title:'A little learning is on its way.',message:'Loading your subject…'});return;}
   if(account.user?.libraryOnly){$('#app').innerHTML='<div class="workspace"><div class="content-layout page-library"><main id="main" tabindex="-1">'+libraryView()+'</main></div></div>';mountLibrary();mountShellControls({library:true});return;}
   if(!visibleNav().some(i=>i[0]===route)&&!['settings','account'].includes(route))route='learn';
   $('#app').innerHTML=`<aside class="sidebar"><a class="brand" href="#learn">${icon('chip')}<span>cs<span class="brand-quest">quest</span></span></a><div class="brand-tag">YOUR COMPUTER SCIENCE ADVENTURE</div><nav aria-label="Main navigation">${visibleNav().map(([id,i,name])=>`<a class="nav-item ${route===id?'selected':''}" href="#${id}" ${route===id?'aria-current="page"':''}>${icon(i)}<span>${name}</span>${['practice','errors'].includes(id)&&dueReviews?`<span class="nav-review-count" aria-label="${dueReviews} reviews due">${Math.min(99,dueReviews)}${dueReviews>99?'+':''}</span>`:''}</a>`).join('')}</nav><div class="sidebar-bottom">${mascot('happy','mini-buddy')}<p>Big ideas start<br>with little bits.</p><a class="nav-item account-sidebar ${route==='account'?'selected':''}" href="#account">${avatarMarkup(account.user?.avatar||'chip',true)}<span>${account.user?'My profile':'Log in'}</span></a><a class="nav-item ${route==='settings'?'selected':''}" href="#settings">${icon('settings')}<span>Settings</span></a></div></aside>
@@ -255,7 +256,7 @@ document.addEventListener('change',e=>{if(e.target.id==='error-filter')document.
 
 function themeButton(extra=''){const dark=document.documentElement.dataset.theme==='dark';return `<button class="theme-toggle ${extra}" data-action="theme" aria-pressed="${dark}" aria-label="Switch to ${dark?'light':'dark'} mode" title="Switch to ${dark?'light':'dark'} mode">${icon(dark?'moon':'sun')}</button>`;}
 
-function subjectLoadingView(){return `<div class="subject-loading" role="status" aria-live="polite" aria-busy="${!subjectLoadError}">${icon('book')}<h1>${subjectLoadError?'Could not open':'Opening'} ${h(loadingSubject.name)}${subjectLoadError?'': '...'}</h1><p>${subjectLoadError?'Your progress is safe. Retry loading, or choose another subject.':'Preparing your lessons and saved progress.'}</p>${subjectLoadError?`<div class="button-row"><button class="btn primary" data-action="retry-subject">TRY AGAIN</button><button class="btn secondary" data-action="subjects">CHOOSE A SUBJECT</button></div>`:'<div class="subject-loading-track" aria-hidden="true"></div>'}</div>`;}
+function subjectLoadingView(){if(!subjectLoadError)return loadingView({title:"Opening "+loadingSubject.name,message:"Preparing your lessons and saved progress."});return `<div class="subject-loading" role="status" aria-live="polite" aria-busy="${!subjectLoadError}">${icon('book')}<h1>${subjectLoadError?'Could not open':'Opening'} ${h(loadingSubject.name)}${subjectLoadError?'': '...'}</h1><p>${subjectLoadError?'Your progress is safe. Retry loading, or choose another subject.':'Preparing your lessons and saved progress.'}</p>${subjectLoadError?`<div class="button-row"><button class="btn primary" data-action="retry-subject">TRY AGAIN</button><button class="btn secondary" data-action="subjects">CHOOSE A SUBJECT</button></div>`:'<div class="subject-loading-track" aria-hidden="true"></div>'}</div>`;}
 async function loadCourse(id){
  if(loadedCourses.has(id))return loadedCourses.get(id);
  const response=await fetch('/api/course-content?subject='+encodeURIComponent(id),{signal:AbortSignal.timeout(15000)});
