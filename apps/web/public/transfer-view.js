@@ -20,11 +20,20 @@ export function renderTransferView(root,html){
  patch(root,template.content);
  for(const [node,top] of scroll)if(node.isConnected&&node.scrollTop!==top)node.scrollTop=top;
 }
-export function readTransfers(key){
- try{const saved=JSON.parse(localStorage.getItem(key)||sessionStorage.getItem(key)||'[]');return Array.isArray(saved)?saved.filter(j=>j&&typeof j.id==='string'&&Number.isSafeInteger(j.size)&&j.size>=0).slice(0,1000).map(j=>({...j,state:'paused',error:'Choose the original file to resume. Transfers pause when this browser is closed.'})):[];}catch{return [];}
+const transferFields=['id','name','originalName','size','lastModified','drive','parent','uploaded','state','error','verified','retryCount','updatedAt','dismissed','cancelRequested'];
+export function transferRecord(job){
+ const record={};for(const key of transferFields)if(job[key]!==undefined)record[key]=job[key];
+ record.uploaded=Math.max(0,Math.min(record.size,Number(record.uploaded)||0));
+ const timestamp=Number(record.updatedAt);record.updatedAt=Number.isFinite(timestamp)?timestamp:(Date.parse(record.updatedAt)||0);
+ return record;
 }
-export function saveTransfers(key,jobs){
- try{localStorage.setItem(key,JSON.stringify(jobs.filter(j=>!['done','canceled','skipped'].includes(j.state)).map(({file,controller,inFlight,startedAt,startedUploaded,paintTimer,...j})=>j)));sessionStorage.removeItem(key);}catch{}
+export function readTransfers(key,storage=globalThis.localStorage){
+ try{const saved=JSON.parse(storage?.getItem(key)||globalThis.sessionStorage?.getItem(key)||'[]');if(!Array.isArray(saved))return [];const unique=new Map();for(const item of saved.filter(j=>j&&typeof j.id==='string'&&j.id&&Number.isSafeInteger(j.size)&&j.size>=0).slice(-1000)){const job=transferRecord(item),old=unique.get(job.id);if(!old||job.updatedAt>old.updatedAt||job.updatedAt===old.updatedAt&&(job.dismissed||['done','canceled','skipped'].includes(job.state)))unique.set(job.id,job);}return [...unique.values()];}catch{return [];}
+}
+export function saveTransfers(key,jobs,storage=globalThis.localStorage){
+ // Keep completion/cancellation receipts and dismissal tombstones. A stale tab
+ // must not resurrect work or turn a verified completion into a paused upload.
+ try{const merged=new Map(readTransfers(key,storage).map(job=>[job.id,job]));for(const item of jobs){const job=transferRecord(item),old=merged.get(job.id);if(!old||job.updatedAt>old.updatedAt||job.updatedAt===old.updatedAt&&(!old.dismissed||job.dismissed))merged.set(job.id,job);}storage?.setItem(key,JSON.stringify([...merged.values()].slice(-1000)));globalThis.sessionStorage?.removeItem(key);return true;}catch{return false;}
 }
 export async function chunkChecksum(blob){return [...new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))].map(b=>b.toString(16).padStart(2,'0')).join('');}
 export async function manifestChecksum(chunks){return chunkChecksum(new Blob([chunks.map(c=>`${c.offset}:${c.length}:${c.sha256}\n`).join('')]));}

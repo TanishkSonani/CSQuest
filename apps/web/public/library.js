@@ -4,7 +4,10 @@ import {mountVideoLengths} from './library-video-lengths.js';
 import {mountLibraryExperience} from './library-experience.js';
 import {setPlaybackQueue,setQueueCurrent,advanceQueue,mountQueueControls,isLibraryMedia} from './library-playback-queue.js';
 import {mountVideoTracks} from './video-tracks.js';
-import {renderTransferView,readTransfers,saveTransfers,chunkChecksum,manifestChecksum} from './transfer-view.js';
+import {chunkChecksum} from './transfer-view.js';
+import {createTransferQueue} from './transfer-queue.js';
+import {mountTransferPanel} from './transfer-panel.js';
+import {mountExplorerChrome,mountExplorerColumns} from './explorer-chrome.js';
 import {mountRemoteLaunchers} from './remote-launchers.js';
 import {attachVideoBuffer} from './video-buffer.js';
 import {openDriveSettings} from './library-drive-settings.js';
@@ -23,7 +26,8 @@ const bytes=n=>{if(!Number.isFinite(n))return '—';if(n<1000)return n+' B';cons
 export const formatLibraryBytes=bytes;
 const clock=n=>{n=Math.max(0,Math.floor(n||0));return (n>=3600?Math.floor(n/3600)+':':'')+String(Math.floor(n/60)%60).padStart(2,'0')+':'+String(n%60).padStart(2,'0');};
 let owner=null,drive=null,folder=null,volumes=null,checkedAt=null,entries=[],crumbs=[],allFolders=[],query='',sort='name',grid=false,busy=false,problem='',epoch=0,uploads=[],videoDialog=null,selectedDrive=null,selectedEntry=null,selectedDetails=null,detailsBusy=false,detailsError='',detailsEpoch=0,metadataProbe=null;
-const activeUploads=new Set(),parallelUploads=4;
+let uploadQueue=null,transferPanel=null,preparingUpload=null;
+let locations=[{drive:null,folder:null}],locationIndex=0;
 let accessRole=null;
 let locationWritable=false;
 const canWrite=()=>accessRole==='owner'||accessRole==='editor'&&locationWritable;
@@ -32,37 +36,28 @@ let detailsOpen=false;
 const expandedFolders=new Set();
 function setDetailsOpen(open){detailsOpen=open;root()?.querySelector(".library-browser-layout")?.classList.toggle("is-details-hidden",!open);root()?.querySelector("[data-lib-command=details]")?.setAttribute("aria-pressed",String(open));}
 matchMedia("(max-width:1250px)").addEventListener("change",event=>{if(event.matches)setDetailsOpen(false);});
-let transferPaint=null;
 let transferRefresh=null;
-let completionCollapsed=false;
-let trayExpanded=false,selectedFiles=new Set(),conflictMode='keep',lastUndo=null;
+let conflictMode='keep';
 const root=()=>document.querySelector('[data-library]');
 const storageKey=()=>`csquest:library-uploads:${owner}`;
-function remember(){saveTransfers(storageKey(),uploads);}
-
-const transferBytes=u=>Math.min(u.size,(u.uploaded||0)+(u.inFlight||0));
-function transferStatus(u){
- if(u.state==='verifying')return 'Verifying upload integrity';if(u.state==='done')return u.verified?'Uploaded and verified':'Uploaded';if(u.state==='queued')return `Queued · position ${uploads.filter(t=>t.state==='queued').indexOf(u)+1} · starts automatically`;
- if(u.state==='skipped')return 'Skipped · existing file kept';if(u.state==='waiting')return navigator.onLine?'Retrying automatically…':'Waiting for connection…';
- if(u.state!=='uploading')return u.error||u.state;if(u.checking)return 'Checking saved file data';
- const seconds=(performance.now()-u.startedAt)/1000,rate=(transferBytes(u)-(u.startedUploaded||0))/seconds;
- return seconds>1&&rate>0?`Uploading · ${bytes(rate)}/s · ${clock((u.size-transferBytes(u))/rate)} left`:'Uploading';
+function ensureTransfers(){
+ if(uploadQueue)return;
+ const queueOwner=owner;
+ uploadQueue=createTransferQueue({key:storageKey(),request:api,sendChunk,onChange:queue=>{uploads=queue.jobs;transferPanel?.render();},onComplete:()=>{if(owner!==queueOwner)return;if(!transferRefresh)transferRefresh=setTimeout(()=>{transferRefresh=null;if(owner===queueOwner)refresh();},250);}});
+ uploads=uploadQueue.jobs;transferPanel=mountTransferPanel({queue:uploadQueue});transferPanel.render();
 }
-async function sendChunk(u,chunk){
+
+async function sendChunk(u,chunk,{signal,onProgress,offset}){
  const digest=await chunkChecksum(chunk);
+ if(signal.aborted)throw new DOMException('Upload paused','AbortError');
  return new Promise((resolve,reject)=>{
-  const xhr=new XMLHttpRequest(),signal=u.controller.signal;
-  const abort=()=>xhr.abort(),cleanup=()=>signal.removeEventListener('abort',abort);
-  xhr.open('PUT',`/api/library/chunk?id=${u.id}&offset=${u.uploaded}`);xhr.withCredentials=true;xhr.timeout=600000;
+  const xhr=new XMLHttpRequest(),abort=()=>xhr.abort(),cleanup=()=>signal.removeEventListener('abort',abort);
+  xhr.open('PUT',`/api/library/chunk?id=${u.id}&offset=${offset}`);xhr.withCredentials=true;xhr.timeout=600000;
   xhr.setRequestHeader('X-CSQuest-Request','1');xhr.setRequestHeader('X-CSQuest-Chunk-SHA256',digest);xhr.setRequestHeader('Content-Type','application/octet-stream');
-  xhr.upload.onprogress=event=>{u.inFlight=event.loaded;if(!transferPaint)transferPaint=setTimeout(()=>{transferPaint=null;drawTransfers();},200);};
+  xhr.upload.onprogress=event=>onProgress(event.loaded);
   xhr.onload=()=>{cleanup();let result;try{result=JSON.parse(xhr.responseText);}catch{reject(Error('Unexpected upload response. Retry to resume.'));return;}if(xhr.status>=200&&xhr.status<300)resolve(result);else reject(Object.assign(Error(result.error||'Upload failed. Retry to resume.'),{status:xhr.status}));};
-  xhr.onerror=()=>{cleanup();reject(Object.assign(Error('Connection lost. Retrying from the saved position.'),{retryable:true}));};
-  xhr.ontimeout=()=>{cleanup();reject(Object.assign(Error('Upload timed out. Retrying from the saved position.'),{retryable:true}));};
-  xhr.onabort=()=>{cleanup();reject(new DOMException('Upload paused.','AbortError'));};
-  signal.addEventListener('abort',abort,{once:true});
-  if(signal.aborted){cleanup();reject(new DOMException('Upload paused.','AbortError'));return;}
-  xhr.send(chunk);
+  xhr.onerror=xhr.ontimeout=()=>{cleanup();reject(Object.assign(Error('Connection interrupted. Retrying from saved progress.'),{retryable:true}));};
+  xhr.onabort=()=>{cleanup();reject(new DOMException('Upload paused','AbortError'));};signal.addEventListener('abort',abort,{once:true});if(signal.aborted){cleanup();reject(new DOMException('Upload paused','AbortError'));return;}xhr.send(chunk);
  });
 }
 async function api(action,body,{method,signal}={}){
@@ -76,8 +71,8 @@ export function mountLibrary(){
  const next=account.user?.id||null;
  if(next!==owner){
   accessRole=null;
-  uploads.forEach(u=>u.controller?.abort());epoch++;owner=next;drive=null;folder=null;entries=[];allFolders=[];volumes=null;checkedAt=null;problem='';clearDetails();selectedDrive=null;
-  uploads=readTransfers(storageKey());
+  preparingUpload?.controller.abort();preparingUpload=null;clearTimeout(transferRefresh);transferRefresh=null;uploadQueue?.dispose();transferPanel?.dispose();uploadQueue=null;transferPanel=null;epoch++;owner=next;locations=[{drive:null,folder:null}];locationIndex=0;drive=null;folder=null;entries=[];allFolders=[];volumes=null;checkedAt=null;problem='';clearDetails();selectedDrive=null;
+  uploads=[];if(owner)ensureTransfers();
   videoDialog?.close();
  }
  drawTransfers();
@@ -115,20 +110,13 @@ function draw(){
  mountPrivateContext();
  mountVideoLengths({root:el,entries,url:fileUrl,selected:selectedExplorerIds});
  if(selectedDetails)mountFileExtras({api,file:selectedDetails,panel:el.querySelector('[data-lib-details]'),admin:canManage()});
+ el.querySelector('[data-lib-search]')?.setAttribute('value',query);const sortControl=el.querySelector('[data-lib-sort]');if(sortControl)sortControl.value=sort.split(':')[0];
+ mountExplorerChrome({root:el,entries,drive,folder,currentSort:sort,volumes:volumes||[],refresh,history:{canBack:locationIndex>0,canForward:locationIndex<locations.length-1,back:()=>{if(locationIndex>0){const target=locations[--locationIndex];navigate(target.drive,target.folder,false);}},forward:()=>{if(locationIndex<locations.length-1){const target=locations[++locationIndex];navigate(target.drive,target.folder,false);}}},newText:canWrite()&&drive?()=>libraryNotepad({location:[drive,...crumbs.map(c=>c.name)].join(' / '),save:file=>addFiles([file])}):null});
  mountLibraryDrawer(el);
 }
 
 function filesMarkup(){return explorerFiles(entries,{selected:selectedEntry,query,sort,grid});}
-function transfersMarkup(){return uploads.length?`<h2 class="library-section-label">${icon('upload')} Transfers · up to ${parallelUploads} files at once</h2>${uploads.map((u,i)=>`<article class="library-transfer" data-transfer-id="${h(u.id)}"><div><strong>${h(u.name)}</strong><small>${h(transferStatus(u))} · ${bytes(transferBytes(u))} / ${bytes(u.size)} · ${u.drive==='boot'?'Boot':u.drive==='object'?'Object':'Block'}</small><progress max="${Math.max(1,u.size)}" value="${u.state==='done'?Math.max(1,u.size):transferBytes(u)}" aria-label="Upload progress for ${h(u.name)}"></progress></div>${u.state==='paused'?`<button class="btn secondary" data-lib-retry="${i}">${u.file?'RETRY':'CHOOSE FILE TO RESUME'}</button>`:''}${['uploading','queued','waiting'].includes(u.state)?`<button class="library-small-button" data-lib-pause="${i}" aria-label="Pause upload of ${h(u.name)}">Ⅱ</button>`:''}${u.state==='queued'?`<button class="library-small-button" data-lib-prioritize="${i}" aria-label="Prioritize ${h(u.name)}">↑</button>`:''}${!['done','canceled','skipped','verifying'].includes(u.state)?`<button class="library-small-button" data-lib-cancel="${i}" aria-label="Cancel upload of ${h(u.name)}">${icon('close')}</button>`:u.state==='verifying'?'':`<button class="library-small-button" data-lib-dismiss="${i}" aria-label="Dismiss transfer">${icon('close')}</button>`}</article>`).join('')}`:'';}
-function drawTransfers(){
-
- remember();
- let tray=document.querySelector('[data-library-tray]');
- if(!owner||owner!==account.user?.id||!uploads.length){tray?.remove();return;}
- if(!tray){tray=document.createElement('aside');tray.className='library-global-tray';tray.dataset.libraryTray='';tray.setAttribute('aria-label','Upload activity');document.body.append(tray);}
- const active=uploads.filter(u=>u.state==='uploading').length,queued=uploads.filter(u=>u.state==='queued').length,paused=uploads.filter(u=>['paused','waiting'].includes(u.state)).length;
- renderTransferView(tray,`<button data-lib-action="tray" aria-expanded="${trayExpanded}">${icon('upload')} ${active} uploading · ${queued} queued · ${uploads.filter(u=>u.state==='done').length} complete${paused?' · '+paused+' paused / waiting':''} ${trayExpanded?'▾':'▴'}</button><div data-tray-body ${trayExpanded?'':'hidden'}><div class="button-row"><button class="btn secondary" data-lib-action="clear-completed">CLEAR COMPLETED</button><button class="btn secondary" data-lib-action="pause-all">PAUSE ALL</button><button class="btn secondary" data-lib-action="resume-all">RESUME ALL</button></div>${transfersMarkup()}</div>`);
-}
+function drawTransfers(){uploads=uploadQueue?.jobs||[];transferPanel?.render();}
 function clearDetails(){
  detailsEpoch++;selectedEntry=null;selectedDetails=null;detailsBusy=false;detailsError='';
  if(metadataProbe){clearTimeout(metadataProbe.timer);metadataProbe.element.removeAttribute('src');metadataProbe.element.load();metadataProbe=null;}
@@ -177,8 +165,7 @@ async function refresh(){
  try{
   const result=await api('storage');if(ticket!==epoch)return;accessRole=result.role;volumes=result.drives;checkedAt=result.checkedAt;problem='';
   const pending=accessRole&&accessRole!=='viewer'?await api('uploads'):{uploads:[]};if(ticket!==epoch)return;
-  for(const transfer of pending.uploads)if(!uploads.some(u=>u.id===transfer.id))uploads.push({...transfer,lastModified:null,state:'paused',error:'Choose the original file to resume this transfer.'});
-  remember();
+  uploadQueue?.add(pending.uploads.filter(transfer=>!uploadQueue.records.some(u=>u.id===transfer.id)).map(transfer=>({...transfer,lastModified:null,state:'checking'})));
   if(drive){const [listing,tree]=await Promise.all([api('list?'+new URLSearchParams({drive,...(folder?{parent:folder}:{})})),api('folders?drive='+drive)]);if(ticket!==epoch)return;entries=listing.entries;locationWritable=listing.canWrite===true;crumbs=listing.breadcrumbs;allFolders=tree.folders;if(selectedEntry){const selected=entries.find(e=>e.id===selectedEntry);if(!selected)clearDetails();else if(selectedDetails&&(selected.name!==selectedDetails.name||selected.updatedAt!==selectedDetails.updatedAt))loadDetails(selectedEntry);}}
  }catch(e){
   if(ticket===epoch){
@@ -190,11 +177,11 @@ async function refresh(){
   }
  }finally{if(ticket===epoch){busy=false;draw();drawTransfers();}}
 }
-async function navigate(nextDrive,nextFolder=null){drive=nextDrive;folder=nextFolder;query='';entries=[];crumbs=[];allFolders=[];clearDetails();selectedDrive=nextDrive;await refresh();}
+async function navigate(nextDrive,nextFolder=null,record=true){if(record&&(drive!==nextDrive||folder!==nextFolder)){locations=locations.slice(0,locationIndex+1);locations.push({drive:nextDrive,folder:nextFolder});locationIndex=locations.length-1;}drive=nextDrive;folder=nextFolder;query='';entries=[];crumbs=[];allFolders=[];clearDetails();selectedDrive=nextDrive;await refresh();}
 const tapToOpen=()=>matchMedia('(pointer:coarse)').matches||innerWidth<=650;
 function openEntry(id){const e=entries.find(e=>e.id===id);if(!e)return;if(isLibraryMedia(e))setPlaybackQueue([...entries].sort((a,b)=>a.name.localeCompare(b.name,undefined,{numeric:true})),{current:e.id,label:crumbs.at(-1)?.name||'Folder'});if(e.kind==='folder')navigate(drive,e.id);else if(/\.txt$/i.test(e.name))openTextFile(e);else if(mediaKind(e.name)==='audio')playLibraryAudio(e,volumes.find(v=>v.id===drive).name);else if(mediaKind(e.name)==='video')playVideo(e);else if(/\.(pdf|png|jpe?g|gif|webp|avif)$/i.test(e.name)){api('bookmark',{id:e.id,position:0,speed:1}).catch(()=>{});previewLibraryFile(e);}else{api('bookmark',{id:e.id,position:0,speed:1}).catch(()=>{});const a=document.createElement('a');a.href=fileUrl(e.id,true);a.click();}}
 function selectEntry(id){updateExplorerSelection([id]);const changed=selectedEntry!==id;selectedEntry=id;root()?.querySelectorAll('[data-lib-entry]').forEach(row=>{const selected=row.dataset.libEntry===id;row.classList.toggle('is-selected',selected);row.querySelector('[data-lib-open]')?.setAttribute('aria-pressed',String(selected));});if(changed||!selectedDetails&&!detailsBusy)loadDetails(id);document.dispatchEvent(new CustomEvent('library-entry-selected',{detail:{id}}));}
-function matchingTransfer(file,targetDrive,targetFolder){return uploads.find(u=>u.state==='paused'&&u.drive===targetDrive&&u.parent===targetFolder&&(u.originalName||u.name)===file.name&&u.size===file.size);}
+function matchingTransfer(file,targetDrive,targetFolder){return uploads.find(u=>!u.cancelRequested&&['paused','waiting-file','failed'].includes(u.state)&&u.drive===targetDrive&&(u.parent??null)===(targetFolder??null)&&(u.originalName||u.name)===file.name&&u.size===file.size&&(u.lastModified==null||u.lastModified===file.lastModified));}
 function formDialog(title,initial,onSubmit,{deleting=false}={}){
  const dialog=document.createElement('dialog');dialog.className='library-form-dialog';dialog.setAttribute('aria-label',title);
  dialog.innerHTML=`<form><div class="modal-heading"><h2>${h(title)}</h2><button type="button" class="icon-button" data-form-close aria-label="Close">${icon('close')}</button></div>${deleting?`<p>Permanently delete <strong>${h(initial)}</strong>? This cannot be undone.</p>`:`<label>Name<input name="name" value="${h(initial)}" maxlength="200" required autocomplete="off"></label>`}<p role="alert" data-form-error></p><div class="button-row"><button type="button" class="btn secondary" data-form-close>CANCEL</button><button type="submit" class="btn">${deleting?'DELETE':'SAVE'}</button></div></form>`;
@@ -218,10 +205,13 @@ async function addFiles(files){
  if(!canWrite()){problem='Your Library access is view only.';draw();return;}
  if(!files.length)return;
  if(files.length>100){problem='Select up to 100 files at a time. No uploads were started.';draw();return;}
- const targetDrive=drive,targetFolder=folder,prepared=[];
- const requestOwner=owner;
+ if(preparingUpload?.owner===owner){problem='The previous file selection is still being checked. Please wait.';draw();return false;}
+ const targetDrive=drive,targetFolder=folder,prepared=[],queue=uploadQueue;
+ const requestOwner=owner,preparation={owner,controller:new AbortController()};preparingUpload=preparation;
+ const stillCurrent=()=>requestOwner===owner&&queue===uploadQueue&&!preparation.controller.signal.aborted;
  try{
-  const snapshot=await api('storage');if(requestOwner!==owner)return;volumes=snapshot.drives;checkedAt=snapshot.checkedAt;
+  await queue.reconcile();if(!stillCurrent())return false;uploads=queue.jobs;
+  const snapshot=await api('storage',null,{signal:preparation.controller.signal});if(!stillCurrent())return false;volumes=snapshot.drives;checkedAt=snapshot.checkedAt;
   const needed=new Map();
   for(const file of files){
    const existing=matchingTransfer(file,targetDrive,targetFolder);
@@ -236,76 +226,17 @@ async function addFiles(files){
   }
   const fresh=files.filter(file=>!matchingTransfer(file,targetDrive,targetFolder));
   if(fresh.length){
-   const batch=await api('prepare',{drive:targetDrive,parent:targetFolder,conflict:conflictMode,files:fresh.map(f=>({name:f.name,size:f.size,path:f.webkitRelativePath||undefined}))});
-   if(requestOwner!==owner)return;
-   fresh.forEach((file,i)=>prepared.push({file,name:batch.uploads[i].name,originalName:file.name,size:file.size,lastModified:file.lastModified,drive:targetDrive,parent:batch.uploads[i].parent||targetFolder,uploaded:0,state:batch.uploads[i].skipped?'skipped':'queued',id:batch.uploads[i].id}));
+   const batch=await api('prepare',{drive:targetDrive,parent:targetFolder,conflict:conflictMode,files:fresh.map(f=>({name:f.name,size:f.size,path:f.webkitRelativePath||undefined}))},{signal:preparation.controller.signal});
+   if(!stillCurrent())return false;
+   fresh.forEach((file,i)=>prepared.push({file,name:batch.uploads[i].name,originalName:file.name,size:file.size,lastModified:file.lastModified,drive:targetDrive,parent:batch.uploads[i].parent??targetFolder,uploaded:0,state:batch.uploads[i].skipped?'skipped':'queued',id:batch.uploads[i].id}));
   }
   problem='';draw();
- }catch(e){if(requestOwner===owner){problem=e.message;draw();}return false;}
- for(const file of files){
-  const existing=matchingTransfer(file,targetDrive,targetFolder);
-  if(existing){existing.file=file;existing.state='queued';existing.error='';}
-  else {const ready=prepared.find(u=>u.file===file);if(ready)uploads.push(ready);}
- }
- completionCollapsed=false;trayExpanded=true;drawTransfers();processUploads();return true;
+  for(const file of files){const existing=matchingTransfer(file,targetDrive,targetFolder);if(existing){await queue.resume(existing.id,file);if(!stillCurrent())return false;if(existing.state==='failed')throw Error(existing.error);}}
+  if(!stillCurrent())return false;queue.add(prepared);uploads=queue.jobs;drawTransfers();return true;
+ }catch(e){if(stillCurrent()){problem=e.message;draw();}return false;}finally{if(preparingUpload===preparation)preparingUpload=null;}
 }
-function processUploads(){
- if(!owner||!['owner','editor'].includes(accessRole))return;
- for(const u of uploads){
-  if(activeUploads.size>=parallelUploads)break;
-  if(u.state!=='queued'||!u.file||activeUploads.has(u))continue;
-  const currentOwner=owner;activeUploads.add(u);
-  uploadFile(u,currentOwner).finally(()=>{
-   activeUploads.delete(u);drawTransfers();processUploads();
-   if(currentOwner===owner&&!transferRefresh)transferRefresh=setTimeout(()=>{transferRefresh=null;refresh();},250);
-  });
- }
-}
-async function uploadFile(u,currentOwner){
-   u.state='uploading';u.error='';u.controller=new AbortController();drawTransfers();
-   try{
-    let session;
-    if(u.id){try{session=await api('upload?id='+u.id,null,{signal:u.controller.signal});}catch(e){if(e.status!==404)throw e;u.id=null;}}
-    if(u.state==='canceled'||u.state==='paused'||currentOwner!==owner)throw Error('Canceled');
-    if(!u.id){session=await api('upload',{drive:u.drive,parent:u.parent,name:u.name,size:u.size},{signal:u.controller.signal});u.id=session.id;}
-    u.checking=!!((session.chunks||[]).length||(session.resumeChecks||[]).length);drawTransfers();
-    for(const check of [...(session.chunks||[]).map(c=>({start:c.offset,length:c.length,sha256:c.sha256})),...(session.resumeChecks||[])]){
-     if(u.state!=='uploading'||u.controller.signal.aborted)throw new DOMException('Paused','AbortError');
-     const data=await u.file.slice(check.start,check.start+check.length).arrayBuffer();
-     const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),b=>b.toString(16).padStart(2,'0')).join('');
-     if(digest!==check.sha256)throw Error('This file does not match the saved transfer. Choose the original file, or cancel this transfer to start again.');
-    }
-    u.checking=false;u.uploaded=session.uploaded;u.inFlight=0;u.startedAt=performance.now();u.startedUploaded=u.uploaded;drawTransfers();
-    if(session.status!=='ready'){
-     while(u.uploaded<u.size){
-      if(u.state==='canceled'||currentOwner!==owner)throw Error('Canceled');
-      const chunk=u.file.slice(u.uploaded,Math.min(u.size,u.uploaded+session.chunkBytes));
-      const result=await sendChunk(u,chunk);u.uploaded=result.uploaded;u.inFlight=0;drawTransfers();
-     }
-     if(u.state==='canceled'||currentOwner!==owner)throw Error('Canceled');u.state='verifying';drawTransfers();const check=await api('upload?id='+u.id);const completed=await api('complete',{id:u.id,checksum:await manifestChecksum(check.chunks||[])},{signal:u.controller.signal});u.verified=completed.verified===true;
-    }
-    u.state='done';u.uploaded=u.size;u.verified=!!session.verified||!!u.verified;
-   }catch(e){if(!['canceled','paused'].includes(u.state)){
-    const retryable=e.retryable||e instanceof TypeError||e.name==='TimeoutError'||[408,429,500,502,503,504].includes(e.status);
-    if(retryable&&(u.retryCount||0)<5&&currentOwner===owner){u.state='waiting';u.error='Retrying automatically…';u.retryCount=(u.retryCount||0)+1;setTimeout(()=>{if(u.state==='waiting'&&currentOwner===owner){if(navigator.onLine){u.state='queued';processUploads();}drawTransfers();}},Math.min(30000,1000*2**u.retryCount));}
-    else{u.state='paused';u.error=e.name==='AbortError'?'Upload paused. Retry to resume.':e.message;}
-   }}
-   finally{u.inFlight=0;u.checking=false;delete u.controller;drawTransfers();}
-}
-async function cancelUpload(u){
- u.state='canceled';u.controller?.abort();drawTransfers();
- if(u.id)try{await api('cancel',{id:u.id});}catch(e){u.state='paused';u.error=e.message;drawTransfers();}
- await refresh();
-}
-async function restoreTransferCenter(){
- try{
-  if(['owner','editor'].includes(accessRole)){
-   const result=await api('uploads');for(const upload of result.uploads)if(!uploads.some(u=>u.id===upload.id))uploads.push({...upload,originalName:upload.name,state:'paused',error:'Choose the original file to resume.'});
-  }
-  if(!uploads.length){problem='No unfinished transfers. Open a drive to upload files.';draw();return;}
-  trayExpanded=true;drawTransfers();
- }catch(error){problem=error.message;draw();}
-}
+function processUploads(){uploadQueue?.pump();}
+async function restoreTransferCenter(){await uploadQueue?.reconcile();transferPanel?.open();}
 function openLibraryItem(file){if(mediaKind(file.name)==='video')playVideo(file);else if(mediaKind(file.name)==='audio'){videoDialog?.close();playLibraryAudio(file,'Library');}else previewLibraryFile(file);}
 window.addEventListener('library-media-open',event=>openLibraryItem(event.detail));
 function videoKey(id){return `csquest:library-video:${owner}:${id}`;}
@@ -392,20 +323,14 @@ export function playVideo(file){
  dialog.addEventListener('close',()=>{loading(false);disposeBuffer();disposeTracks();window.removeEventListener('resize',resizePopups);clearTimeout(controlsTimer);clearTimeout(feedbackTimer);document.removeEventListener('fullscreenchange',fullscreenChanged);persist();video.pause();video.removeAttribute('src');video.load();dialog.remove();if(videoDialog===dialog)videoDialog=null;if(previous?.isConnected)previous.focus();});
 }
 document.addEventListener('csquest-audio-start',()=>videoDialog?.querySelector('video')?.pause());
-window.addEventListener('account-status',()=>{if(owner&&account.user?.id!==owner){uploads.forEach(u=>u.controller?.abort());remember();videoDialog?.close();clearDetails();document.querySelectorAll('.library-form-dialog').forEach(d=>d.close());epoch++;owner=null;entries=[];crumbs=[];allFolders=[];volumes=null;checkedAt=null;uploads=[];busy=false;}});
-window.addEventListener('online',()=>{for(const u of uploads)if(u.state==='waiting'){u.state='queued';}processUploads();drawTransfers();});
+window.addEventListener('account-status',()=>{if(owner&&account.user?.id!==owner){preparingUpload?.controller.abort();preparingUpload=null;clearTimeout(transferRefresh);transferRefresh=null;uploadQueue?.dispose();transferPanel?.dispose();uploadQueue=null;transferPanel=null;videoDialog?.close();clearDetails();document.querySelectorAll('.library-form-dialog').forEach(d=>d.close());epoch++;owner=null;entries=[];crumbs=[];allFolders=[];volumes=null;checkedAt=null;uploads=[];busy=false;}});
 document.addEventListener('click',event=>{
  const node=event.target.closest('[data-library],[data-library-tray]');if(!node)return;
  const button=event.target.closest('button');if(!button)return;
  const act=button.dataset.libAction;
  if(act==='drive-settings'){openDriveSettings({drives:volumes||[],api,refresh});return;}
- if(act==='clear-completed'){uploads=uploads.filter(u=>!['done','canceled','skipped'].includes(u.state));drawTransfers();return;}
+ if(act==='clear-completed'){uploadQueue?.clear();return;}
  if(button.dataset.libCommand){const action=button.dataset.libCommand,id=button.dataset.libTarget,entry=entries.find(e=>e.id===id),ids=selectedExplorerIds();if(action==='details'){setDetailsOpen(!detailsOpen);return;}if(action==='open'&&id){openEntry(id);return;}if(action==='download'){const a=document.createElement('a');a.href=ids.length===1&&entry?.kind==='file'?fileUrl(id,true):'/api/library/archive?ids='+ids.join(',');a.click();return;}if(action==='rename'&&entry){formDialog('Rename',entry.name,name=>api('rename',{id:entry.id,name}));return;}if(action==='share'&&entry){manageLibraryAccess(api,entry);return;}if(action==='move'){root().querySelector('[data-bulk-move]')?.click();return;}if(action==='delete'){root().querySelector('[data-bulk-delete]')?.click();return;}return;}
- if(act==='tray'){trayExpanded=!trayExpanded;drawTransfers();return;}
- if(act==='pause-all'){for(const u of uploads)if(['uploading','queued','waiting'].includes(u.state)){u.state='paused';u.error='Paused by you.';u.controller?.abort();}drawTransfers();return;}
- if(act==='resume-all'){for(const u of uploads)if(u.state==='paused'&&u.file){u.state='queued';u.error='';u.retryCount=0;}processUploads();drawTransfers();return;}
- if(button.hasAttribute('data-lib-pause')){const u=uploads[Number(button.dataset.libPause)];u.state='paused';u.error='Paused by you.';u.controller?.abort();drawTransfers();return;}
- if(button.hasAttribute('data-lib-prioritize')){const index=Number(button.dataset.libPrioritize),u=uploads[index];uploads.splice(index,1);uploads.unshift(u);drawTransfers();return;}
  if(act==='refresh'){refresh();return;}
  if(act==='access'){manageLibraryAccess(api);return;}
  if(act==='share'){const item=selectedDetails||entries.find(e=>e.id===selectedEntry);if(canManage()&&item)manageLibraryAccess(api,item);return;}
@@ -423,14 +348,12 @@ document.addEventListener('click',event=>{
  if(button.dataset.libRename){const e=entries.find(e=>e.id===button.dataset.libRename);formDialog('Rename',e.name,name=>api('rename',{id:e.id,name}));return;}
  if(button.dataset.libMove){const e=entries.find(e=>e.id===button.dataset.libMove);if(e)moveDialog(e);return;}
  if(button.dataset.libDelete){const e=entries.find(e=>e.id===button.dataset.libDelete);formDialog('Delete '+(e.kind==='folder'?'folder':'file'),e.name,async()=>{await api('delete',{id:e.id});window.dispatchEvent(new CustomEvent('library-file-removed',{detail:e.id}));},{deleting:true});return;}
- if(button.hasAttribute('data-lib-cancel')){cancelUpload(uploads[Number(button.dataset.libCancel)]);return;}
- if(button.hasAttribute('data-lib-retry')){const u=uploads[Number(button.dataset.libRetry)];u.retryCount=0;if(u.file){u.state='queued';processUploads();}else{const picker=document.createElement('input');picker.type='file';picker.onchange=()=>{const f=picker.files[0];if(f&&f.name===(u.originalName||u.name)&&f.size===u.size){u.file=f;u.state='queued';processUploads();}else{u.error='Choose the same original file to resume.';drawTransfers();}};picker.click();}return;}
- if(button.hasAttribute('data-lib-dismiss')){uploads.splice(Number(button.dataset.libDismiss),1);drawTransfers();}
+
 });
-function repaintFiles(){root().querySelector('[data-lib-files]').innerHTML=filesMarkup();mountLibraryOrganizer({api,entries,drive,folder,admin:canWrite(),refresh,navigate,selectEntry,addFiles,getConflict:()=>conflictMode,setConflict:value=>conflictMode=value});mountRemoteLaunchers({drive,folder,admin:canManage()});mountVideoLengths({root:root(),entries,url:fileUrl,selected:selectedExplorerIds});}
+function repaintFiles(){root().querySelector('[data-lib-files]').innerHTML=filesMarkup();mountLibraryOrganizer({api,entries,drive,folder,admin:canWrite(),refresh,navigate,selectEntry,addFiles,getConflict:()=>conflictMode,setConflict:value=>conflictMode=value});mountRemoteLaunchers({drive,folder,admin:canManage()});mountVideoLengths({root:root(),entries,url:fileUrl,selected:selectedExplorerIds});mountPrivateContext();mountExplorerColumns(root());const video=root().querySelector('.library-video-selection');if(video)root().querySelector('.explorer-statusbar')?.append(video);}
 document.addEventListener('library-selection-cleared',()=>{clearDetails();setDetailsOpen(false);renderDetails();});
 document.addEventListener('input',e=>{if(e.target.matches('[data-lib-search]')){query=e.target.value;repaintFiles();}});
-document.addEventListener('change',e=>{if(e.target.matches('[data-lib-sort]')){sort=e.target.value;repaintFiles();}});
+document.addEventListener('change',e=>{if(e.target.matches('[data-lib-sort]')){sort=e.target.value;draw();}});
 document.addEventListener('dragover',e=>{if(e.target.closest('.library-explorer')&&drive&&canWrite()){e.preventDefault();e.dataTransfer.dropEffect='copy';}});
 document.addEventListener('drop',e=>{if(e.target.closest('.library-explorer')&&drive&&canWrite()){e.preventDefault();addFiles([...e.dataTransfer.files]);}});
 
@@ -439,4 +362,10 @@ document.addEventListener('dblclick',event=>{if(tapToOpen()||!event.target.close
 document.addEventListener('toggle',event=>{const branch=event.target.closest?.('[data-tree-branch]');if(branch)branch.open?expandedFolders.add(branch.dataset.treeBranch):expandedFolders.delete(branch.dataset.treeBranch);},true);
 
 async function openTextFile(entry){if(entry.size>2*1024**2){problem='Notepad previews text files up to 2 MB. Download larger files to edit them.';draw();return;}try{const response=await fetch(fileUrl(entry.id));if(!response.ok)throw Error('This text file could not be opened.');const text=await response.text();libraryNotepad({name:entry.name,text,readOnly:!canWrite(),location:[drive,...crumbs.map(c=>c.name)].join(' / '),save:async file=>{const previous=conflictMode;try{if(file.name===entry.name)conflictMode='replace';return await addFiles([file]);}finally{conflictMode=previous;}}});}catch(error){problem=error.message;draw();}}
-function mountPrivateContext(){const host=root()?.querySelector('.library-explorer');if(!host)return;const command=(name,id)=>{selectEntry(id);const b=root().querySelector('[data-lib-command="'+name+'"]');b?.click();};explorerContextMenu(host,{selection:()=>selectedEntry,select:selectEntry,open:openEntry,download:id=>command('download',id),...(canWrite()?{rename:id=>command('rename',id),move:id=>command('move',id),remove:id=>command('delete',id),...(canManage()?{share:id=>command('share',id)}:{}),newDirectory:()=>root().querySelector('[data-lib-action=folder]')?.click(),newText:()=>libraryNotepad({location:[drive,...crumbs.map(c=>c.name)].join(' / '),save:file=>addFiles([file])}),upload:()=>root().querySelector('[data-lib-upload]')?.click()}:{}),details:id=>{selectEntry(id);setDetailsOpen(true);},refresh});}
+function mountPrivateContext(){const host=root()?.querySelector('.library-explorer');if(!host)return;const command=(name,id)=>{if(!selectedExplorerIds().includes(id))selectEntry(id);const b=root().querySelector('[data-lib-command="'+name+'"]');b?.click();};explorerContextMenu(host,{selection:selectedExplorerIds,select:selectEntry,toggleSelect:id=>{root().classList.add('is-selecting-files');if(!selectedExplorerIds().includes(id))selectEntry(id);},selectAll:()=>root().querySelector('[data-select-all]')?.click(),clearSelection:()=>root().querySelector('[data-unselect-all]')?.click(),open:openEntry,download:id=>command('download',id),...(canWrite()?{rename:id=>command('rename',id),move:id=>command('move',id),remove:id=>command('delete',id),...(canManage()?{share:id=>command('share',id)}:{}),newDirectory:()=>root().querySelector('[data-lib-action=folder]')?.click(),newText:()=>libraryNotepad({location:[drive,...crumbs.map(c=>c.name)].join(' / '),save:file=>addFiles([file])}),upload:()=>root().querySelector('[data-lib-upload]')?.click()}:{}),details:id=>{selectEntry(id);setDetailsOpen(true);},refresh});}
+
+document.addEventListener('explorer-reverse-sort',event=>{if(!event.target.closest('[data-library]'))return;sort=sort.includes(':desc')?sort.split(':')[0]+':asc':sort.split(':')[0]+':desc';draw();});
+
+document.addEventListener('explorer-sort',event=>{if(!event.target.closest('[data-library]'))return;const key=event.detail;sort=sort===key+':asc'?key+':desc':key+':asc';draw();});
+
+document.addEventListener('explorer-order',event=>{if(!event.target.closest('[data-library]'))return;sort=sort.split(':')[0]+':'+event.detail;draw();});

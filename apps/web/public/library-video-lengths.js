@@ -7,11 +7,11 @@ export function mountVideoLengths({root,entries,url,selected}){
  const key=e=>url(e.id)+'|'+e.size+'|'+e.updatedAt;let dead=false,active=0,requested=false;
  const queue=[],queued=new Set(),stops=new Set();
  const bar=document.createElement('div');bar.className='library-video-selection';bar.innerHTML='<button type="button" class="btn secondary" data-video-total-action>Total video length</button><output data-video-total-output aria-live="polite"></output>';
- (root.querySelector('.library-folder-status')||root.querySelector('[data-bulk-bar]')?.parentElement||root).append(bar);
+ (root.querySelector('.explorer-statusbar')||root.querySelector('.library-folder-status')||root.querySelector('[data-bulk-bar]')?.parentElement||root).append(bar);
  function chosen(){return selected().filter(id=>byId.has(id));}
  function paint(){
   if(dead)return;
-  for(const [id,e] of byId){const value=cache.get(key(e));const cell=root.querySelector('[data-video-duration-id="'+id+'"]');if(cell){cell.textContent=value===undefined?'…':value===null?'—':videoClock(value);cell.title=value===null?'Length unavailable in this browser':value===undefined?'Reading video metadata when visible':videoClock(value);}}
+  for(const [id,e] of byId){const value=cache.get(key(e));if(Number.isFinite(value))e.mediaDuration=value;const cell=root.querySelector('[data-video-duration-id="'+id+'"]');if(cell){cell.textContent=value===undefined?'…':value===null?'—':videoClock(value);cell.title=value===null?'Length unavailable in this browser':value===undefined?'Reading video metadata when visible':videoClock(value);}}
   const ids=chosen(),known=ids.map(id=>cache.get(key(byId.get(id)))),ready=known.filter(n=>Number.isFinite(n)),pending=known.filter(n=>n===undefined).length,failed=known.filter(n=>n===null).length;
   bar.hidden=!ids.length;bar.querySelector('button').disabled=!ids.length;
   bar.querySelector('output').textContent=requested?`${videoClock(ready.reduce((a,b)=>a+b,0))} · ${ready.length}/${ids.length} videos${pending?' · Reading lengths…':''}${failed?' · '+failed+' unavailable (excluded)':''}`:`${ids.length} video${ids.length===1?'':'s'} selected`;
@@ -26,8 +26,8 @@ export function mountVideoLengths({root,entries,url,selected}){
  const observer=new IntersectionObserver(items=>{for(const item of items)if(item.isIntersecting){enqueue(item.target.dataset.libEntry);observer.unobserve(item.target);}},{root:root.querySelector('[data-lib-files]'),rootMargin:'80px'});
  root.querySelectorAll('[data-lib-entry]').forEach(row=>{if(byId.has(row.dataset.libEntry))observer.observe(row);});
  let signature=chosen().join(',');function selection(){const next=chosen().join(',');if(next!==signature){signature=next;requested=false;}paint();}
- document.addEventListener('library-bulk-selection',selection);root.addEventListener('change',selection);root.addEventListener('click',selection);
+ document.addEventListener('library-bulk-selection',selection);root.addEventListener('change',selection);root.addEventListener('click',selection);root.addEventListener('explorer-selection-change',selection);
  const lifecycle=new MutationObserver(()=>{if(!bar.isConnected)dispose();});lifecycle.observe(document.body,{childList:true,subtree:true});
- dispose=()=>{dead=true;queue.length=0;observer.disconnect();lifecycle.disconnect();for(const stop of [...stops])stop();bar.remove();document.removeEventListener('library-bulk-selection',selection);root.removeEventListener('change',selection);root.removeEventListener('click',selection);};
+ dispose=()=>{dead=true;queue.length=0;observer.disconnect();lifecycle.disconnect();for(const stop of [...stops])stop();bar.remove();document.removeEventListener('library-bulk-selection',selection);root.removeEventListener('change',selection);root.removeEventListener('click',selection);root.removeEventListener('explorer-selection-change',selection);};
  paint();
 }

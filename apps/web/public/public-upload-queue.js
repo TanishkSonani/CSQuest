@@ -1,14 +1,52 @@
-import {renderTransferView,readTransfers,saveTransfers,chunkChecksum,manifestChecksum} from './transfer-view.js';
-import {escapeHtml as h} from '/shared/engine.js';
-import {displayBytes} from './explorer-layout.js';
+import {createTransferQueue,terminalTransferStates} from './transfer-queue.js';
+import {chunkChecksum} from './transfer-view.js';
+import {mountTransferPanel} from './transfer-panel.js';
+
 export function publicUploadQueue({token,request,refresh,message}){
- const key='csquest:public-uploads:'+token;let jobs=[],active=0,expanded=true,completionCollapsed=false;
- jobs=readTransfers(key);
- const persist=()=>saveTransfers(key,jobs);
- function draw(){persist();let tray=document.querySelector('[data-public-upload-tray]');if(!jobs.length){tray?.remove();return;}if(!tray){tray=document.createElement('aside');tray.className='library-global-tray';tray.dataset.publicUploadTray='';tray.setAttribute('aria-label','Public upload activity');document.body.append(tray);}renderTransferView(tray,`<button data-collapse aria-expanded="${expanded}">${jobs.filter(j=>j.state==='uploading').length} uploading · ${jobs.filter(j=>j.state==='queued').length} queued · ${jobs.filter(j=>j.state==='done').length} complete ${expanded?'▾':'▴'}</button><div data-tray-body ${expanded?'':'hidden'}><div class="button-row"><button class="btn secondary" data-clear>CLEAR COMPLETED</button></div>${jobs.map((j,i)=>`<article class="library-transfer" data-transfer-id="${h(j.id)}"><div><strong>${h(j.name)}</strong><small>${h(j.error||(j.checking?'Checking saved file data':j.state==='done'&&j.verified?'Uploaded and verified':j.state))} · ${displayBytes(Math.min(j.size,j.uploaded+(j.inFlight||0)))} / ${displayBytes(j.size)}</small><progress aria-label="Upload progress for ${h(j.name)}" max="${Math.max(1,j.size)}" value="${Math.min(j.size,j.uploaded+(j.inFlight||0))}"></progress></div>${['uploading','queued','waiting'].includes(j.state)?`<button class="icon-button" data-pause="${i}" aria-label="Pause ${h(j.name)}">Ⅱ</button>`:j.state==='paused'?`<button class="btn secondary" data-resume="${i}">${j.file?'RESUME':'CHOOSE FILE'}</button>`:''}${!['done','canceled','skipped','verifying'].includes(j.state)?`<button class="icon-button" data-cancel="${i}" aria-label="Cancel ${h(j.name)}">×</button>`:''}</article>`).join('')}</div>`);tray.querySelector('[data-collapse]').onclick=()=>{expanded=!expanded;draw();};tray.querySelector('[data-clear]').onclick=()=>{jobs=jobs.filter(j=>!['done','canceled','skipped'].includes(j.state));draw();};tray.querySelectorAll('[data-pause]').forEach(b=>b.onclick=()=>{const j=jobs[b.dataset.pause];j.state='paused';j.controller?.abort();draw();});tray.querySelectorAll('[data-resume]').forEach(b=>b.onclick=()=>{const j=jobs[b.dataset.resume];if(j.file){j.state='queued';j.error='';pump();draw();}else{const picker=document.createElement('input');picker.type='file';picker.onchange=()=>{const file=picker.files[0];if(file?.name===(j.originalName||j.name)&&file.size===j.size){j.file=file;j.state='queued';j.error='';pump();}else{j.error='Choose the same original file.';}draw();};picker.click();}});tray.querySelectorAll('[data-cancel]').forEach(b=>b.onclick=async()=>{const j=jobs[b.dataset.cancel];j.state='canceled';j.controller?.abort();draw();try{await request('public-cancel',{id:j.id});refresh();}catch(error){j.state='paused';j.error=error.message;draw();}});}
- async function send(j,blob){const checksum=await chunkChecksum(blob);return new Promise((resolve,reject)=>{const xhr=new XMLHttpRequest();xhr.open('PUT','/api/library/public-chunk?'+new URLSearchParams({token,id:j.id,offset:j.uploaded}));xhr.timeout=600000;xhr.setRequestHeader('X-CSQuest-Request','1');xhr.setRequestHeader('X-CSQuest-Chunk-SHA256',checksum);xhr.setRequestHeader('Content-Type','application/octet-stream');const abort=()=>xhr.abort(),cleanup=()=>j.controller.signal.removeEventListener('abort',abort);j.controller.signal.addEventListener('abort',abort,{once:true});xhr.upload.onprogress=e=>{j.inFlight=e.loaded;if(!j.paintTimer)j.paintTimer=setTimeout(()=>{j.paintTimer=null;draw();},200);};xhr.onload=()=>{cleanup();try{const value=JSON.parse(xhr.responseText);if(xhr.status>=200&&xhr.status<300)resolve(value);else reject(Object.assign(Error(value.error||'Upload failed.'),{status:xhr.status}));}catch(error){reject(error);}};xhr.onerror=xhr.ontimeout=()=>{cleanup();reject(Object.assign(Error('Connection interrupted. Retrying…'),{retryable:true}));};xhr.onabort=()=>{cleanup();reject(new DOMException('Paused','AbortError'));};if(j.controller.signal.aborted){cleanup();reject(new DOMException('Paused','AbortError'));return;}xhr.send(blob);});}
- function pump(){for(const j of jobs){if(active>=4)break;if(j.state!=='queued'||!j.file)continue;active++;j.state='uploading';j.controller=new AbortController();run(j).finally(()=>{active--;delete j.controller;j.inFlight=0;draw();pump();});}draw();}
- async function run(j){try{const state=await request('public-upload?id='+j.id);if(j.state!=='uploading')return;j.checking=true;draw();for(const check of [...(state.chunks||[]).map(c=>({start:c.offset,length:c.length,sha256:c.sha256})),...(state.resumeChecks||[])]){if(j.state!=='uploading'||j.controller.signal.aborted)throw new DOMException('Paused','AbortError');const data=await j.file.slice(check.start,check.start+check.length).arrayBuffer(),digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',data))].map(b=>b.toString(16).padStart(2,'0')).join('');if(digest!==check.sha256)throw Error('This file does not match the saved transfer. Choose the original file.');}j.checking=false;j.uploaded=state.uploaded;if(state.status!=='ready'){while(j.uploaded<j.size){if(j.state!=='uploading')return;const result=await send(j,j.file.slice(j.uploaded,Math.min(j.size,j.uploaded+state.chunkBytes)));j.uploaded=result.uploaded;j.inFlight=0;draw();}if(j.state!=='uploading')return;j.state='verifying';draw();const check=await request('public-upload?id='+j.id);const completed=await request('public-complete',{id:j.id,checksum:await manifestChecksum(check.chunks||[])});j.verified=completed.verified===true;}j.state='done';j.verified=!!state.verified||!!j.verified;j.file=null;j.error='';refresh();}catch(error){j.checking=false;if(['paused','canceled'].includes(j.state))return;const retry=error.retryable||error instanceof TypeError||[408,429,500,502,503,504].includes(error.status);if(retry&&(j.retries||0)<5){j.state='waiting';j.retries=(j.retries||0)+1;j.error='Waiting to reconnect…';setTimeout(()=>{if(j.state==='waiting'&&navigator.onLine){j.state='queued';j.error='';pump();}},Math.min(30000,1000*2**j.retries));}else{j.state='paused';j.error=error.message;}}}
- async function add(files,parent){if(!files.length)return;if(files.length>100){message('Select up to 100 files per batch.');return;}try{const result=await request('public-prepare',{parent,conflict:'keep',files:files.map(f=>({name:f.name,size:f.size,path:f.webkitRelativePath||undefined}))});files.forEach((file,i)=>{const upload=result.uploads[i];jobs.push({...upload,file,originalName:file.name,uploaded:upload.uploaded||0,state:upload.skipped?'skipped':'queued'});});completionCollapsed=false;expanded=true;message('');pump();refresh();return true;}catch(error){message(error.message);return false;}}
- const online=()=>{for(const j of jobs)if(j.state==='waiting'){j.state='queued';j.error='';}pump();};window.addEventListener('online',online);draw();return {add,dispose(){jobs.forEach(j=>{if(j.state==='uploading')j.state='paused';j.controller?.abort();});persist();window.removeEventListener('online',online);document.querySelector('[data-public-upload-tray]')?.remove();}};
+ let panel,disposed=false,completionRefresh=null,preparationController=null;
+ const queue=createTransferQueue({
+  key:'csquest:public-uploads:'+token,
+  request:(action,body,options)=>request('public-'+action,body,options),
+  sendChunk:async(job,blob,{offset,signal,onProgress})=>{
+   const checksum=await chunkChecksum(blob);
+   if(signal.aborted)throw new DOMException('Upload interrupted.','AbortError');
+   return new Promise((resolve,reject)=>{
+    const xhr=new XMLHttpRequest(),cleanup=()=>signal.removeEventListener('abort',abort),abort=()=>xhr.abort();
+    xhr.open('PUT','/api/library/public-chunk?'+new URLSearchParams({token,id:job.id,offset}));xhr.timeout=600000;
+    xhr.setRequestHeader('X-CSQuest-Request','1');xhr.setRequestHeader('X-CSQuest-Chunk-SHA256',checksum);xhr.setRequestHeader('Content-Type','application/octet-stream');
+    signal.addEventListener('abort',abort,{once:true});xhr.upload.onprogress=e=>onProgress(e.loaded);
+    xhr.onload=()=>{cleanup();try{const value=JSON.parse(xhr.responseText);if(xhr.status>=200&&xhr.status<300)resolve(value);else reject(Object.assign(Error(value.error||'Upload failed.'),{status:xhr.status}));}catch(error){reject(error);}};
+    xhr.onerror=xhr.ontimeout=()=>{cleanup();reject(Object.assign(Error('Connection interrupted.'),{retryable:true}));};
+    xhr.onabort=()=>{cleanup();reject(new DOMException('Upload interrupted.','AbortError'));};
+    if(signal.aborted){cleanup();reject(new DOMException('Upload interrupted.','AbortError'));return;}xhr.send(blob);
+   });
+  },
+  onChange:()=>panel?.render(),
+  onComplete:()=>{if(!disposed&&!completionRefresh)completionRefresh=setTimeout(()=>{completionRefresh=null;if(!disposed)refresh();},250);}
+ });
+ panel=mountTransferPanel({queue,key:'public',label:'Transfers'});
+ let adding=false;
+ async function add(files,parent){
+  if(disposed||!files.length)return false;
+  if(adding){message('The previous selection is still being checked. Please wait.');return false;}
+  if(files.length>100){message('Select up to 100 files per batch.');return false;}
+  adding=true;preparationController=new AbortController();
+  try{
+   await queue.reconcile();
+   if(disposed)return false;
+   const fresh=[];
+   for(const file of files){
+    const saved=queue.jobs.find(job=>!terminalTransferStates.has(job.state)&&!job.cancelRequested&&job.state!=='cancelling'&&(job.originalName||job.name)===file.name&&job.size===file.size&&(job.lastModified==null||job.lastModified===file.lastModified)&&(job.parent||null)===(parent||null));
+    if(saved){await queue.resume(saved.id,file);if(disposed)return false;if(saved.state==='failed')throw Error(saved.error);}
+    else fresh.push(file);
+   }
+   if(fresh.length){
+    const result=await request('public-prepare',{parent,conflict:'keep',files:fresh.map(file=>({name:file.name,size:file.size,path:file.webkitRelativePath||undefined}))},{signal:preparationController.signal});
+    if(disposed)return false;
+    queue.add(fresh.map((file,i)=>({...result.uploads[i],file,size:file.size,parent:result.uploads[i].parent??parent??null,originalName:file.name,lastModified:file.lastModified,uploaded:result.uploads[i].uploaded||0,state:result.uploads[i].skipped?'skipped':'queued'})));
+   }
+   message('');panel.render();refresh();return true;
+  }catch(error){if(!disposed)message(error.message);return false;}finally{adding=false;preparationController=null;}
+ }
+ return {add,queue,dispose(){disposed=true;preparationController?.abort();clearTimeout(completionRefresh);queue.dispose();panel.dispose();}};
 }

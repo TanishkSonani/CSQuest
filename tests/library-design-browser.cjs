@@ -1,3 +1,4 @@
+const {selectFile}=require('./explorer-browser-helpers.cjs');
 const {chromium}=require('../tooling/browser-qa/node_modules/playwright');
 const assert=require('node:assert/strict');
 const fs=require('node:fs/promises');
@@ -25,21 +26,21 @@ const fs=require('node:fs/promises');
   await page.getByRole('button',{name:'Open boot storage',exact:true}).click();
   await page.locator('.library-file-duration').filter({hasText:/00:0/}).first().waitFor({timeout:20000});
   const ids=Object.values(uploaded).map(u=>u.id);
-  for(const id of ids)await page.locator(`[data-lib-entry="${id}"] .library-file-selector`).check();
+  for(const name of Object.keys(uploaded))await selectFile(page,name);
   await page.locator('[data-video-total-action]').click();await page.locator('[data-video-total-output]').filter({hasText:'unavailable (excluded)'}).waitFor({timeout:20000});
   assert.match(await page.locator('[data-video-total-output]').innerText(),/2\/3 videos/);
-  await page.getByRole('button',{name:'Open Library menu',exact:true}).click();assert.equal(await page.getByRole('button',{name:'Share selected item',exact:true}).locator('svg circle').count(),3);await page.keyboard.press('Escape');
+  await page.locator('[data-explorer-menu=files]').click();assert.equal(await page.getByRole('button',{name:'Share selected item',exact:true}).locator('svg circle').count(),3);await page.keyboard.press('Escape');
   for(const theme of ['light','dark'])for(const width of [320,390,768,1440]){
    await page.setViewportSize({width,height:900});await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);
    await page.waitForTimeout(100);assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false,theme+' '+width+' page overflow');
    const row=page.locator('.library-file').filter({hasText:'landscape.mp4'});assert.ok(await row.locator('.library-file-duration').isVisible());
-   if(width<=650){assert.ok(await page.locator('.library-mobile-menu').evaluate(e=>e.getBoundingClientRect().height>=48));assert.ok(await row.locator('.library-file-selector').evaluate(e=>e.getBoundingClientRect().width>=24));assert.ok(await page.locator('.library-heading .btn').evaluateAll(items=>items.every(e=>e.scrollWidth<=e.clientWidth+1)),'Heading controls must not overlap');}
+   if(width<=650){assert.ok(await page.locator('.library-mobile-menu').evaluate(e=>e.getBoundingClientRect().height>=48));assert.ok(await row.locator('[data-file-menu]').evaluate(e=>e.getBoundingClientRect().height>=44));assert.equal(await page.locator('[data-lib-entry] input[type=checkbox]').count(),0);}
    await page.screenshot({path:`${output}/${theme}-${width}.png`});
   }
   await page.locator('[data-lib-search]').fill('landscape');await page.waitForTimeout(100);assert.equal(await page.locator('.library-file').count(),1);
   await page.locator('.library-file-duration').filter({hasText:/00:0/}).waitFor();
-  const link=await f.ok(await f.req('public-links',{drive:'boot',days:1})),guest=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true}),pub=await guest.newPage();pub.on('pageerror',e=>errors.push(e.message));await pub.goto(f.base+'/library-share.html#'+link.token);await pub.locator('[data-public-drive]').click();await pub.locator(`[data-lib-entry="${uploaded['landscape.mp4'].id}"] .library-file-duration`).filter({hasText:/00:0/}).waitFor();await pub.locator(`[data-lib-entry="${uploaded['landscape.mp4'].id}"] .library-file-selector`).check();await pub.locator('[data-video-total-action]').click();await pub.locator('[data-video-total-output]').filter({hasText:'1/1 videos'}).waitFor();assert.equal(await pub.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);await pub.screenshot({path:`${output}/public-390.png`});
-  await pub.locator('[data-public-unselect]').click();assert.equal(await pub.locator('.library-file-selector:checked').count(),0);assert.equal(await pub.locator('.library-video-selection').isVisible(),false);
+  const link=await f.ok(await f.req('public-links',{drive:'boot',days:1})),guest=await browser.newContext({viewport:{width:390,height:844},isMobile:true,hasTouch:true}),pub=await guest.newPage();pub.on('pageerror',e=>errors.push(e.message));await pub.goto(f.base+'/library-share.html#'+link.token);await pub.locator('[data-public-drive]').click();await pub.locator(`[data-lib-entry="${uploaded['landscape.mp4'].id}"] .library-file-duration`).filter({hasText:/00:0/}).waitFor();await pub.locator(`[data-lib-entry="${uploaded['landscape.mp4'].id}"] [data-file-menu]`).click();await pub.getByRole('menuitem',{name:'Select file',exact:true}).click();await pub.locator('[data-video-total-action]').click();await pub.locator('[data-video-total-output]').filter({hasText:'1/1 videos'}).waitFor();assert.equal(await pub.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);await pub.screenshot({path:`${output}/public-390.png`});
+  await pub.locator('[data-explorer-menu=files]').click();await pub.getByRole('menuitem',{name:'Clear selection',exact:true}).click();assert.equal(await pub.locator('[data-lib-entry].is-selected').count(),0);assert.equal(await pub.locator('.library-video-selection').isVisible(),false);
   assert.deepEqual(errors,[]);console.log('Library design passed: real MP4 metadata, selected 2/3 duration with unavailable exclusion, share icon, desktop/mobile light/dark, touch targets, bounded layouts, search and public unselect.');
  }finally{await browser?.close();await cleanup?.();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

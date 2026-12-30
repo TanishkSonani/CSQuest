@@ -104,6 +104,7 @@ export function createLibrary({pool,drives=libraryDrives(),ownerId=process.env.L
     assertLocationWrite(writeScope,entry.drive,entry.parent_id);
     if(entry.kind!=='file')fail(400,'Choose an uploaded file.');
     if(entry.status!=='uploading'&&entry.status!=='ready')fail(404,'Upload is no longer available.');
+    if(entry.status==='uploading'&&new Date(entry.expires_at).getTime()<Date.now())fail(410,'This upload session expired. Dismiss the transfer and start a new upload.');
     const drive=drives.find(d=>d.id===entry.drive);await inspect(drive);
     send(200,{...publicEntry(entry),verified:!!entry.integrity_checksum,chunks:await uploadChunks(pool,entry.id),chunkBytes:CHUNK_BYTES,resumeChecks:entry.status==='uploading'?await resumeChecks(entry,drive):[]});return true;
    }
